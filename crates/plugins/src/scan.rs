@@ -231,9 +231,10 @@ mod tests {
         let text = file.to_string_lossy().into_owned();
         let kept = Cache { version: VERSION, entries: vec![Entry { path: text.clone(), size, modified, found: vec![found("keys")], error: None }] };
         std::fs::write(&cache, serde_json::to_vec(&kept).unwrap()).unwrap();
-        // The executable named does not exist: any file looked at again would be left out.
+        // The executable named does not exist: any file looked at again would be left out. (The
+        // plugins installed on this computer are looked at too, and left out: not this test's.)
         let (got, skipped) = scan(&dir.join("no-such-exe"), std::slice::from_ref(&plugins), Some(&cache));
-        assert!(got.contains(&found("keys")) && skipped.is_empty(), "{got:?} {skipped:?}");
+        assert!(got.contains(&found("keys")) && !skipped.iter().any(|why| why.contains("keys.clap")), "{got:?} {skipped:?}");
         // Once it changes it is looked at again, and here that fails and says why.
         std::fs::write(&file, b"a different file now").unwrap();
         let (got, skipped) = scan(&dir.join("no-such-exe"), std::slice::from_ref(&plugins), Some(&cache));

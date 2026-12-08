@@ -6,6 +6,7 @@ use std::cell::Cell;
 use std::ffi::c_void;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use loopcraft_audio::hosted::{Note, Plugin as Played, Touch};
 use vst3::Steinberg::Vst::{
@@ -18,16 +19,35 @@ use vst3::Steinberg::{
 };
 use vst3::{Class, ComPtr, ComRef, ComWrapper, Interface};
 
-use crate::vst3::{Module, hex, load, remember};
+use crate::vst3::{Instance, Module, hex, load, remember};
 
 const SYNTH: TUID = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
 const HALF: TUID = [16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1];
 const LATE: u32 = 64;
 
 struct Stand {
+    /// What it tells of the order the host lets go in, when a test asks.
+    order: Option<Arc<Order>>,
     instrument: bool,
     held: std::cell::RefCell<Vec<(i16, f32)>>,
     gain: Cell<f32>,
+}
+
+/// The order a copy and its bundle are let go in: the factory went, and a copy went after it.
+#[derive(Default)]
+struct Order {
+    factory_gone: AtomicBool,
+    copy_after_factory: AtomicBool,
+}
+
+impl Drop for Stand {
+    fn drop(&mut self) {
+        if let Some(order) = &self.order
+            && order.factory_gone.load(Ordering::SeqCst)
+        {
+            order.copy_after_factory.store(true, Ordering::SeqCst);
+        }
+    }
 }
 
 impl Class for Stand {
@@ -159,7 +179,18 @@ impl IAudioProcessorTrait for Stand {
     }
 }
 
-struct Factory;
+#[derive(Default)]
+struct Factory {
+    order: Option<Arc<Order>>,
+}
+
+impl Drop for Factory {
+    fn drop(&mut self) {
+        if let Some(order) = &self.order {
+            order.factory_gone.store(true, Ordering::SeqCst);
+        }
+    }
+}
 
 impl Class for Factory {
     type Interfaces = (IPluginFactory,);
@@ -198,7 +229,7 @@ impl IPluginFactoryTrait for Factory {
             _ => return kInvalidArgument,
         };
         let iid = unsafe { std::slice::from_raw_parts(iid.cast::<u8>(), 16) };
-        let stand = ComWrapper::new(Stand { instrument, held: Default::default(), gain: Cell::new(0.5) });
+        let stand = ComWrapper::new(Stand { order: self.order.clone(), instrument, held: Default::default(), gain: Cell::new(0.5) });
         let made: Option<*mut c_void> = if iid == IComponent::IID {
             stand.to_com_ptr::<IComponent>().map(|p| p.into_raw().cast())
         } else if iid == IPluginBase::IID {
@@ -218,7 +249,7 @@ impl IPluginFactoryTrait for Factory {
 
 /// The stand-ins as the bundle `stand.vst3`, kept loaded by the returned handle.
 fn module() -> Arc<Module> {
-    let factory: ComPtr<IPluginFactory> = ComWrapper::new(Factory).to_com_ptr().unwrap();
+    let factory: ComPtr<IPluginFactory> = ComWrapper::new(Factory::default()).to_com_ptr().unwrap();
     let module = Module::with_factory(factory, Path::new("stand.vst3"), None).unwrap();
     remember(&module);
     module
@@ -257,4 +288,18 @@ fn an_effect_works_on_what_it_is_handed_and_says_how_late_it_is() {
     half.process(&[], &mut l, &mut r);
     assert!(l.iter().all(|x| (*x - 0.4).abs() < 1e-6) && r.iter().all(|x| (*x + 0.2).abs() < 1e-6));
     assert_eq!(half.latency(), LATE as usize);
+}
+
+#[test]
+fn a_copy_lets_go_of_the_plugin_before_its_bundle_goes() {
+    // A bridged plugin (yabridge) ends its other process as its bundle goes: a reference released
+    // after that ended the app.
+    let order = Arc::new(Order::default());
+    let factory: ComPtr<IPluginFactory> = ComWrapper::new(Factory { order: Some(order.clone()) }).to_com_ptr().unwrap();
+    let module = Module::with_factory(factory, Path::new("order.vst3"), None).unwrap();
+    let copy = Instance::new(&module, &hex(&SYNTH.map(|b| b as std::ffi::c_char)), &[], 48000.0, 512, true).unwrap();
+    drop(module);
+    drop(copy);
+    assert!(order.factory_gone.load(Ordering::SeqCst), "the bundle went with its last copy");
+    assert!(!order.copy_after_factory.load(Ordering::SeqCst), "the copy went first");
 }

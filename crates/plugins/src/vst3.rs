@@ -47,7 +47,8 @@ pub struct Descriptor {
 
 /// One loaded plugin bundle.
 pub struct Module {
-    factory: ComPtr<IPluginFactory>,
+    /// Its factory, released before the bundle is told it is let go (`None` only then).
+    factory: Option<ComPtr<IPluginFactory>>,
     pub path: PathBuf,
     pub plugins: Vec<Descriptor>,
     /// The library, let go after the factory; `None` for a module that is part of this program (a test's).
@@ -168,13 +169,13 @@ impl Module {
                 })
                 .collect()
         };
-        Ok(Arc::new(Module { factory, path: path.to_path_buf(), plugins, library, crashed: AtomicU32::new(0) }))
+        Ok(Arc::new(Module { factory: Some(factory), path: path.to_path_buf(), plugins, library, crashed: AtomicU32::new(0) }))
     }
 
     /// An object of class `cid` from the factory, as interface `I`.
     fn create<I: Interface>(&self, cid: &TUID) -> Option<ComPtr<I>> {
         let mut object: *mut c_void = ptr::null_mut();
-        let factory = &self.factory;
+        let factory = self.factory.as_ref()?;
         // SAFETY: the factory makes the object; `ComPtr` takes the reference it hands back.
         let made = guard::call(|| unsafe { factory.createInstance(cid.as_ptr(), I::IID.as_ptr().cast(), &mut object) }).ok()?;
         if made != kResultOk {
@@ -188,12 +189,17 @@ impl Module {
 impl Drop for Module {
     fn drop(&mut self) {
         let Some(library) = self.library.take() else { return };
-        // A bundle whose code crashed stays loaded, as the crash left it.
+        // A bundle whose code crashed stays loaded, its factory too, as the crash left it.
         if self.crashed.load(Ordering::Acquire) != 0 {
+            std::mem::forget(self.factory.take());
             std::mem::forget(library);
             return;
         }
-        // The factory goes first, then the bundle is told it is let go.
+        // The factory goes first, then the bundle is told it is let go: a bridged plugin
+        // (yabridge) takes its other process down in its exit function, and a reference released
+        // after that ends the app.
+        let factory = self.factory.take();
+        let _ = guard::call(move || drop(factory));
         // SAFETY: the bundle's own exit function, by the name every VST3 binary exports it under.
         let ended = guard::call(|| unsafe {
             let name: &[u8] = if cfg!(windows) { b"ExitDll\0" } else { b"ModuleExit\0" };
@@ -535,7 +541,6 @@ pub(crate) struct Editor {
 
 /// One copy of a plugin, set up to play at one rate.
 pub struct Instance {
-    module: Arc<Module>,
     component: ComPtr<IComponent>,
     processor: ComPtr<IAudioProcessor>,
     /// Its edit controller: a class of its own, or the component itself.
@@ -555,6 +560,9 @@ pub struct Instance {
     crashed: AtomicU32,
     latency: AtomicU32,
     editor: Mutex<Option<Editor>>,
+    /// The bundle it came from, last: fields drop in order, and every reference into the
+    /// bundle's code above is released before the last copy lets the bundle go.
+    module: Arc<Module>,
 }
 
 // SAFETY: VST3 has a copy called from the main thread and the audio thread; which call is made on
@@ -596,7 +604,7 @@ impl Instance {
             format!("{name} crashed as it started: {}", guard::describe(code))
         };
         // SAFETY: a component the factory made, started as VST3 says, with our host as its context.
-        let started = guard::call(|| unsafe { component.initialize(context) }).map_err(&stopped)?;
+        let started = guard::call(|| unsafe { component.initialize(context) }).map_err(stopped)?;
         if started != kResultOk {
             return Err(format!("{name} would not start"));
         }
@@ -604,11 +612,11 @@ impl Instance {
         // Its controller: a class of its own, or the component itself.
         let mut controller_cid: TUID = [0; 16];
         // SAFETY: the component's own answer, into a plain id.
-        let named = guard::call(|| unsafe { component.getControllerClassId(&mut controller_cid) }).map_err(&stopped)? == kResultOk;
+        let named = guard::call(|| unsafe { component.getControllerClassId(&mut controller_cid) }).map_err(stopped)? == kResultOk;
         let (controller, separate) = match named.then(|| module.create::<IEditController>(&controller_cid)).flatten() {
             Some(controller) => {
                 // SAFETY: as for the component.
-                let ok = guard::call(|| unsafe { controller.initialize(context) }).map_err(&stopped)? == kResultOk;
+                let ok = guard::call(|| unsafe { controller.initialize(context) }).map_err(stopped)? == kResultOk;
                 (ok.then_some(controller), true)
             }
             None => (component.cast::<IEditController>(), false),

@@ -362,7 +362,7 @@ impl Instance {
         // SAFETY: the factory is the file's; `host` and `cid` outlive the call, and the host
         // outlives the plugin (it is kept in the instance, which destroys the plugin first).
         let plugin =
-            guard::call(|| unsafe { (*factory).create_plugin.map_or(ptr::null(), |create| create(factory, &*host, cid.as_ptr())) }).map_err(&stopped)?;
+            guard::call(|| unsafe { (*factory).create_plugin.map_or(ptr::null(), |create| create(factory, &*host, cid.as_ptr())) }).map_err(stopped)?;
         if plugin.is_null() {
             return Err(format!("{} has no plugin {id}", lib.path.display()));
         }
@@ -377,7 +377,7 @@ impl Instance {
                 ext(CLAP_EXT_AUDIO_PORTS).cast::<clap_plugin_audio_ports>(),
             )
         })
-        .map_err(&stopped)?;
+        .map_err(stopped)?;
         let mut made = Instance {
             lib: lib.clone(),
             plugin,
