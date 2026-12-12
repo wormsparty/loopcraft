@@ -127,6 +127,9 @@ impl LoopcraftApp {
         }
         self.rec.level = self.recorder.as_mut().map_or(0.0, |recorder| recorder.level());
         self.rec.clipped |= self.rec.level >= CLIP;
+        if let Some(info) = self.recorder.as_mut().and_then(|recorder| recorder.poll_input()) {
+            self.rec.input = info;
+        }
         self.end_measurement();
         // (The renderer is asked for its rate only while a take runs.)
         let longest = self.take.map(|_| longest_take_secs(self.session.with_renderer(|r| r.sample_rate())));
@@ -159,7 +162,14 @@ impl LoopcraftApp {
                 }
             }
         }
-        self.rec.input = recorder.input();
+        // Only query input capabilities when monitoring or the settings window needs them: on
+        // Linux/ALSA querying default_input_config opens the capture PCM and must not touch the
+        // audio server during initial startup.
+        if (key.0 || key.2)
+            && let Some(info) = recorder.start_input_probe()
+        {
+            self.rec.input = info;
+        }
         if let Some(e) = failed {
             self.exec("options.monitorInput", json!({"on": false}));
             self.status = format!("Input monitoring: {e}");
@@ -618,6 +628,52 @@ mod tests {
         assert!(rig.app().take.is_some() && unfinished.exists());
         rig.run("transport.cancelRecording", json!({}));
         assert!(rig.app().take.is_none() && !unfinished.exists() && rig.app().session.project.clips.len() == clips);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn input_is_not_probed_at_startup_and_settings_polls_async_probes() {
+        struct AsyncInput {
+            probes: Rc<RefCell<usize>>,
+            ready: Rc<RefCell<Option<Option<InputInfo>>>>,
+        }
+
+        impl AudioRecorder for AsyncInput {
+            fn start(&mut self, _: TakeFile) -> Result<(), String> {
+                Err("unused".into())
+            }
+
+            fn stop(&mut self) -> Result<TakeFile, String> {
+                Err("unused".into())
+            }
+
+            fn start_input_probe(&mut self) -> Option<Option<InputInfo>> {
+                *self.probes.borrow_mut() += 1;
+                None
+            }
+
+            fn poll_input(&mut self) -> Option<Option<InputInfo>> {
+                self.ready.borrow_mut().take()
+            }
+        }
+
+        let dir = sandbox("async_input_probe");
+        let probes = Rc::new(RefCell::new(0));
+        let ready = Rc::new(RefCell::new(None));
+        let mut app = LoopcraftApp::new(Session::default()).with_audio_recorder(Box::new(AsyncInput { probes: probes.clone(), ready: ready.clone() }));
+
+        // Startup with monitoring off and settings closed never probes the capture device.
+        app.follow_input();
+        assert_eq!((*probes.borrow(), app.rec.input), (0, None));
+
+        // Opening settings starts a non-blocking probe, and the result lands once ready.
+        app.session.view.settings = Some(prefs::Tab::Audio);
+        app.follow_input();
+        assert_eq!((*probes.borrow(), app.rec.input), (1, None));
+        let expected = InputInfo { channels: 2, latency: Latency { frames: 0, rate: 48000 } };
+        *ready.borrow_mut() = Some(Some(expected));
+        app.follow_input();
+        assert_eq!((*probes.borrow(), app.rec.input), (1, Some(expected)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

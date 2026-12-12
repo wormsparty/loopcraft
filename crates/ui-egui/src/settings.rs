@@ -32,6 +32,8 @@ pub(crate) struct State {
     /// The audio settings last handed to the host, and what it opened (or why it could not).
     applied: Option<Value>,
     opened: Option<Result<String, String>>,
+    /// Whether the host is currently opening an audio output in the background.
+    opening: bool,
     midi: Option<Box<dyn MidiInputHost>>,
     /// The MIDI input ports last handed to the host to open.
     midi_applied: Option<BTreeSet<String>>,
@@ -62,6 +64,7 @@ impl State {
             seen: Some(prefs::revision()),
             applied: None,
             opened: None,
+            opening: false,
             midi: None,
             midi_applied: None,
             midi_out: None,
@@ -123,7 +126,7 @@ impl State {
 
     /// Lists the audio and MIDI devices again and reopens them.
     fn rescan(&mut self) {
-        (self.devices, self.applied, self.midi_applied, self.midi_out_applied, self.seen) = (None, None, None, None, None);
+        (self.devices, self.applied, self.opening, self.midi_applied, self.midi_out_applied, self.seen) = (None, None, false, None, None, None);
     }
 }
 
@@ -167,6 +170,14 @@ fn sync(app: &mut LoopcraftApp, ctx: &egui::Context) {
         app.settings.tone = None;
         app.exec("channel.noteOff", json!({"channel": channel, "key": loopcraft_project::ROOT_KEY}));
     }
+    if let Some(opened) = app.settings.host.as_mut().and_then(|host| host.poll()) {
+        if let Err(e) = &opened {
+            // The app runs on, silent, and says why.
+            app.status = format!("No audio: {e}");
+        }
+        app.settings.opening = false;
+        app.settings.opened = Some(opened);
+    }
     let revision = prefs::revision();
     if app.settings.seen == Some(revision) {
         return;
@@ -202,13 +213,21 @@ fn sync(app: &mut LoopcraftApp, ctx: &egui::Context) {
         return;
     }
     let Some(host) = app.settings.host.as_mut() else { return };
-    let opened = host.apply(&prefs);
-    if let Err(e) = &opened {
-        // The app runs on, silent, and says why.
-        app.status = format!("No audio: {e}");
-    }
     app.settings.applied = Some(audio);
-    app.settings.opened = Some(opened);
+    match host.start_apply(&prefs) {
+        Some(opened) => {
+            if let Err(e) = &opened {
+                // The app runs on, silent, and says why.
+                app.status = format!("No audio: {e}");
+            }
+            app.settings.opening = false;
+            app.settings.opened = Some(opened);
+        }
+        None => {
+            app.settings.opening = true;
+            app.settings.opened = None;
+        }
+    }
 }
 
 pub fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect, frame: egui::Frame) {
@@ -347,6 +366,7 @@ fn audio(app: &mut LoopcraftApp, ui: &Ui, rows: &mut Rows, current: &Value) {
         (None, _) => ("This version of LoopCraft plays through the system's own output.\nAudio devices cannot be chosen here.".to_string(), t::TEXT_DIM()),
         (_, Some(Ok(opened))) => (opened.clone(), t::LED()),
         (_, Some(Err(e))) => (format!("No audio\n{e}"), t::RECORD()),
+        (_, None) if app.settings.opening => ("Opening audio output…".to_string(), t::TEXT_DIM()),
         (_, None) => ("The output is not open yet".to_string(), t::TEXT_DIM()),
     };
     let input = match (app.rec.input, app.recorder.is_some()) {
@@ -1054,6 +1074,76 @@ mod tests {
         app.now = 2.0;
         sync(&mut app, &ctx);
         assert!(app.settings.tone.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn background_audio_open_reports_outcome_without_blocking_sync() {
+        struct AsyncHost {
+            pending: Rc<RefCell<Option<Result<String, String>>>>,
+            starts: Rc<RefCell<usize>>,
+        }
+
+        impl AudioSettingsHost for AsyncHost {
+            fn outputs(&self) -> Vec<String> {
+                vec!["Speakers".into()]
+            }
+
+            fn inputs(&self) -> Vec<String> {
+                Vec::new()
+            }
+
+            fn apply(&mut self, _: &prefs::Prefs) -> Result<String, String> {
+                Err("sync must use non-blocking start_apply".into())
+            }
+
+            fn start_apply(&mut self, _: &prefs::Prefs) -> Option<Result<String, String>> {
+                *self.starts.borrow_mut() += 1;
+                None
+            }
+
+            fn poll(&mut self) -> Option<Result<String, String>> {
+                self.pending.borrow_mut().take()
+            }
+        }
+
+        let dir = sandbox("async_audio");
+        let ctx = egui::Context::default();
+        let pending = Rc::new(RefCell::new(None));
+        let starts = Rc::new(RefCell::new(0));
+        let mut app = LoopcraftApp::new(loopcraft_engine::Session::default())
+            .with_context(&ctx)
+            .with_audio_settings(Box::new(AsyncHost { pending: pending.clone(), starts: starts.clone() }));
+
+        // First sync starts opening without blocking and leaves `opening` set.
+        sync(&mut app, &ctx);
+        assert_eq!((*starts.borrow(), app.settings.opening, &app.settings.opened), (1, true, &None));
+
+        // While opening in the background, the Audio tab shows the pending state without blocking.
+        app.session.view.settings = Some(Tab::Audio);
+        ctx.begin_pass(egui::RawInput::default());
+        show(&mut app, &ctx, Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0)), egui::Frame::NONE);
+        ctx.end_pass().textures_delta.clear();
+
+        // Subsequent syncs while still pending do not restart or overwrite state.
+        sync(&mut app, &ctx);
+        assert_eq!((*starts.borrow(), app.settings.opening, &app.settings.opened), (1, true, &None));
+
+        // Once the background open finishes, poll delivers the outcome even without a prefs change.
+        *pending.borrow_mut() = Some(Ok("Speakers\n48000 Hz, 2 ch".into()));
+        sync(&mut app, &ctx);
+        assert!(!app.settings.opening);
+        assert_eq!(app.settings.opened, Some(Ok("Speakers\n48000 Hz, 2 ch".into())));
+
+        // A failed background open sets the status message too.
+        app.exec("options.set", json!({"output_device": "gone"}));
+        sync(&mut app, &ctx);
+        assert_eq!((*starts.borrow(), app.settings.opening, &app.settings.opened), (2, true, &None));
+        *pending.borrow_mut() = Some(Err("audio server busy".into()));
+        sync(&mut app, &ctx);
+        assert!(!app.settings.opening);
+        assert!(app.status.contains("No audio: audio server busy"));
+        assert_eq!(app.settings.opened, Some(Err("audio server busy".into())));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

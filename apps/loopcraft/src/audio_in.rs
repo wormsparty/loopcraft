@@ -18,7 +18,7 @@
 //! the rest.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -26,6 +26,13 @@ use std::time::Duration;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SizedSample};
 use loopcraft_ui_egui::{AudioRecorder, InputInfo, Latency, Monitored, TakeFile};
+
+type Waker = Arc<dyn Fn() + Send + Sync>;
+
+struct PendingProbe {
+    device: String,
+    rx: Receiver<Option<InputInfo>>,
+}
 
 enum Msg {
     /// Interleaved frames from the device, while a take runs.
@@ -77,12 +84,15 @@ impl Open {
 pub struct CpalIn {
     /// The chosen device's name, kept current by the audio settings; empty is the system default.
     device: Arc<Mutex<String>>,
+    waker: Option<Waker>,
     open: Option<Open>,
     /// A take runs; monitoring is on.
     taking: bool,
     monitoring: bool,
     /// What the input was the last time it was open, by device name: its latency stays known.
     last: Option<(String, InputInfo)>,
+    /// An in-flight background format probe so ALSA/PulseAudio never blocks the interface thread.
+    probe: Option<PendingProbe>,
 }
 
 fn stream<T: SizedSample>(
@@ -95,14 +105,14 @@ fn stream<T: SizedSample>(
 where
     f32: FromSample<T>,
 {
-    let (channels, rate) = (usize::from(config.channels).max(1), f64::from(config.sample_rate.0));
+    let (channels, rate) = (usize::from(config.channels).max(1), f64::from(config.sample_rate));
     device
         .build_input_stream(
-            config,
+            *config,
             move |data: &[T], info: &cpal::InputCallbackInfo| {
                 let stamp = info.timestamp();
                 shared.block.store(u32::try_from(data.len() / channels).unwrap_or(u32::MAX), Ordering::Relaxed);
-                if let Some(late) = stamp.callback.duration_since(&stamp.capture) {
+                if let Some(late) = stamp.callback.checked_duration_since(stamp.capture) {
                     shared.delay.store((late.as_secs_f64() * rate) as u32, Ordering::Relaxed);
                 }
                 let mut peak = 0.0f32;
@@ -175,7 +185,7 @@ fn run(tx: Sender<Msg>, rx: &Receiver<Msg>, ready: &Sender<Result<(u16, u32), St
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    let (channels, rate) = (config.channels.max(1), config.sample_rate.0);
+    let (channels, rate) = (config.channels.max(1), config.sample_rate);
     let _ = ready.send(Ok((channels, rate)));
     // (The file stops growing at the longest a take is, and says why.)
     let mut take: Option<TakeFile> = None;
@@ -200,7 +210,13 @@ fn run(tx: Sender<Msg>, rx: &Receiver<Msg>, ready: &Sender<Result<(u16, u32), St
 
 impl CpalIn {
     pub fn new(device: Arc<Mutex<String>>) -> Self {
-        CpalIn { device, open: None, taking: false, monitoring: false, last: None }
+        CpalIn { device, waker: None, open: None, taking: false, monitoring: false, last: None, probe: None }
+    }
+
+    /// Wakes the UI thread when a background format probe finishes.
+    pub fn with_waker(mut self, wake: impl Fn() + Send + Sync + 'static) -> Self {
+        self.waker = Some(Arc::new(wake));
+        self
     }
 
     fn chosen(&self) -> String {
@@ -275,9 +291,48 @@ impl AudioRecorder for CpalIn {
         if let Some((_, info)) = self.last.as_ref().filter(|(device, _)| *device == chosen) {
             return Some(*info);
         }
-        // Asking the device for its format does not open it: no latency yet.
-        let config = device(&chosen).ok()?.default_input_config().ok()?;
-        Some(InputInfo { channels: config.channels(), latency: Latency { frames: 0, rate: config.sample_rate().0 } })
+        probe_device(&chosen)
+    }
+
+    fn start_input_probe(&mut self) -> Option<Option<InputInfo>> {
+        let chosen = self.chosen();
+        if let Some(open) = self.open.as_ref() {
+            self.probe = None;
+            return Some(Some(open.info()));
+        }
+        if let Some((_, info)) = self.last.as_ref().filter(|(device, _)| *device == chosen) {
+            self.probe = None;
+            return Some(Some(*info));
+        }
+        if self.probe.as_ref().is_some_and(|p| p.device == chosen) {
+            return self.poll_input();
+        }
+        let (tx, rx) = mpsc::channel();
+        let (name, waker) = (chosen.clone(), self.waker.clone());
+        let spawned = std::thread::Builder::new().name("lc-audio-in-probe".into()).spawn(move || {
+            let info = probe_device(&name);
+            let _ = tx.send(info);
+            if let Some(wake) = waker {
+                wake();
+            }
+        });
+        if spawned.is_err() {
+            return Some(None);
+        }
+        self.probe = Some(PendingProbe { device: chosen, rx });
+        None
+    }
+
+    fn poll_input(&mut self) -> Option<Option<InputInfo>> {
+        let probe = self.probe.take()?;
+        match probe.rx.try_recv() {
+            Ok(info) => (probe.device == self.chosen()).then_some(info),
+            Err(TryRecvError::Empty) => {
+                self.probe = Some(probe);
+                None
+            }
+            Err(TryRecvError::Disconnected) => Some(None),
+        }
     }
 
     fn monitor(&mut self, to: Option<Monitored>) -> Result<(), String> {
@@ -296,11 +351,47 @@ impl AudioRecorder for CpalIn {
     }
 }
 
+/// Queries the default capture format for `name`. On Linux/ALSA this calls `snd_pcm_open`, so the
+/// UI path runs it on a background thread through `CpalIn::start_input_probe`.
+fn probe_device(name: &str) -> Option<InputInfo> {
+    let config = device(name).ok()?.default_input_config().ok()?;
+    Some(InputInfo { channels: config.channels(), latency: Latency { frames: 0, rate: config.sample_rate() } })
+}
+
 impl Drop for CpalIn {
     /// Never leaves the microphone open behind a closed app.
     fn drop(&mut self) {
         self.monitoring = false;
         let _ = self.stop();
         self.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn async_probe_tracks_pending_stale_and_disconnected_probes() {
+        let chosen = Arc::new(Mutex::new("Mic A".to_string()));
+        let mut rec = CpalIn::new(chosen.clone());
+
+        // Pending probe for the current device returns None without spawning a duplicate.
+        let (tx, rx) = mpsc::channel();
+        rec.probe = Some(PendingProbe { device: "Mic A".into(), rx });
+        assert_eq!(rec.start_input_probe(), None);
+        assert_eq!(rec.poll_input(), None);
+
+        // A result that arrives after the user switched devices is ignored as stale.
+        *chosen.lock().unwrap_or_else(PoisonError::into_inner) = "Mic B".into();
+        let info = InputInfo { channels: 2, latency: Latency { frames: 0, rate: 48000 } };
+        assert!(tx.send(Some(info)).is_ok());
+        assert_eq!(rec.poll_input(), None);
+
+        // A probe whose worker exited without sending reports no device cleanly.
+        let (tx, rx) = mpsc::channel::<Option<InputInfo>>();
+        drop(tx);
+        rec.probe = Some(PendingProbe { device: "Mic B".into(), rx });
+        assert_eq!(rec.poll_input(), Some(None));
     }
 }

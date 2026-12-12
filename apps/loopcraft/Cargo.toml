@@ -39,3 +39,7 @@ midir = { workspace = true }
 [build-dependencies]
 # Icon + VERSIONINFO for loopcraft.exe; build.rs only uses it when targeting Windows.
 winresource = "0.1"
+
+# GhostBSD ships a PulseAudio server.
+[target.'cfg(target_os = "freebsd")'.dependencies]
+cpal = { workspace = true, features = ["pulseaudio"] }

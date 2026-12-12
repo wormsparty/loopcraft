@@ -46,9 +46,9 @@ egui = "0.36"
 eframe = { version = "0.36", default-features = false }
 egui_kittest = "0.36"
 rfd = "0.17"
-cpal = "0.16"
+cpal = { git = "https://github.com/storytold/cpal", rev = "46a1628163deed5c3304e042897cf061df6e6ab1" }
 # MIDI input ports (MIT); the desktop app only.
-midir = "0.10"
+midir = "=0.11.1"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

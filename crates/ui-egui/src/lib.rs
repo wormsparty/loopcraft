@@ -135,6 +135,16 @@ pub trait AudioRecorder {
     fn input(&mut self) -> Option<InputInfo> {
         None
     }
+    /// Begins querying the chosen input's format without blocking the interface thread.
+    /// Synchronous hosts answer immediately; desktop hosts probe on a background thread and
+    /// deliver the result through [`Self::poll_input`].
+    fn start_input_probe(&mut self) -> Option<Option<InputInfo>> {
+        Some(self.input())
+    }
+    /// Finishes a background [`Self::start_input_probe`] once it has answered.
+    fn poll_input(&mut self) -> Option<Option<InputInfo>> {
+        None
+    }
     /// Input monitoring: passes the live input on (opening the device) until handed `None`.
     fn monitor(&mut self, _to: Option<Monitored>) -> Result<(), String> {
         Err("this version of LoopCraft cannot pass its input on".into())
@@ -164,6 +174,16 @@ pub trait AudioSettingsHost {
     fn outputs(&self) -> Vec<String>;
     fn inputs(&self) -> Vec<String>;
     fn apply(&mut self, prefs: &loopcraft_engine::prefs::Prefs) -> Result<String, String>;
+    /// Begins opening the output for `prefs` without blocking the interface thread. Synchronous
+    /// hosts answer immediately; desktop hosts open in the background and deliver the outcome
+    /// through [`Self::poll`].
+    fn start_apply(&mut self, prefs: &loopcraft_engine::prefs::Prefs) -> Option<Result<String, String>> {
+        Some(self.apply(prefs))
+    }
+    /// Finishes a background [`Self::start_apply`] once the device has opened or failed.
+    fn poll(&mut self) -> Option<Result<String, String>> {
+        None
+    }
     /// How late what is played is heard, as far as the open output says.
     fn latency(&self) -> Option<Latency> {
         None
@@ -722,6 +742,17 @@ impl LoopcraftApp {
     /// play and the clock (Options ▸ Enable MIDI output, Enable MIDI master sync).
     pub fn with_midi_output(mut self, host: Box<dyn midi::MidiOutputHost>) -> Self {
         self.settings.attach_midi_output(host);
+        self
+    }
+
+    /// Installs the app's fonts and active theme on `ctx` before the first pass so the first
+    /// rendered frame draws the workspace immediately instead of presenting a blank frame.
+    pub fn with_context(mut self, ctx: &egui::Context) -> Self {
+        theme::install_fonts(ctx);
+        theme::set(self.session.view.theme);
+        theme::install(ctx);
+        self.styled = true;
+        self.fonts_ready = true;
         self
     }
 
@@ -3090,6 +3121,21 @@ mod tests {
         drop(&mut app, "another song.loopproj");
         let asked = matches!(&app.confirm, Some(Confirm::Unsaved(then, params)) if then == "file.open" && params["path"] == "another song.loopproj");
         assert!(asked && app.session.project == project && app.session.dirty, "{}", app.status);
+    }
+
+    #[test]
+    fn with_context_installs_fonts_so_the_first_pass_draws_the_workspace() {
+        let ctx = egui::Context::default();
+        let app = LoopcraftApp::new(Session::default()).with_context(&ctx);
+        assert!(app.styled && app.fonts_ready);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            // Fonts installed before the first pass are active on pass 0 (including custom families).
+            let galley = ui.ctx().fonts_mut(|f| f.layout_no_wrap("LoopCraft".into(), t::display(14.0), t::TEXT()));
+            assert!(galley.size().x > 0.0);
+        });
+        assert!(!output.textures_delta.set.is_empty());
+        // No renderer to hand the font atlas to.
+        output.textures_delta.clear();
     }
 }
 

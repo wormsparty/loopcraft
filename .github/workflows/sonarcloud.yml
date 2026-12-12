@@ -1,6 +1,9 @@
 name: SonarCloud
 
 on:
+  # The 06:15 UTC nightly requires a main analysis from the preceding 24 hours.
+  schedule:
+    - cron: "17 4 * * *"
   push:
     branches: [main]
   pull_request:

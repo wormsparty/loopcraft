@@ -66,7 +66,14 @@ mkdir -p "$WORK/bin"
 for bin in loopcraft loopcraft-cli; do
   inputs=()
   for t in "${TARGETS[@]}"; do inputs+=("$CARGO_TARGET_DIR/$t/release/$bin"); done
-  lipo -create -output "$WORK/bin/$bin" "${inputs[@]}"
+  if [[ "$ARCH" == universal ]]; then
+    lipo -create -output "$WORK/bin/$bin" "${inputs[@]}"
+  else
+    cp "${inputs[0]}" "$WORK/bin/$bin"
+    cpu="$ARCH"
+    [[ "$cpu" != aarch64 ]] || cpu=arm64
+    [[ "$(lipo -archs "$WORK/bin/$bin")" == "$cpu" ]] || { echo "error: $bin must be thin $cpu" >&2; exit 1; }
+  fi
   lipo -info "$WORK/bin/$bin"
 done
 
@@ -186,6 +193,12 @@ ditto -c -k --keepParent "$CLI_DIR" "$CLI_ZIP"
 # A bare Mach-O can't carry a stapled ticket; Gatekeeper looks the notarization up online.
 if [ "$NOTARIZE" = 1 ]; then notarize "$CLI_ZIP"; fi
 
-"$WORK/bin/loopcraft-cli" --version
+if [[ "$ARCH" == universal || "$(uname -m)" == "$cpu" ]]; then
+  "$WORK/bin/loopcraft-cli" --version
+elif [[ "$ARCH" == x86_64 ]] && arch -x86_64 /usr/bin/true 2>/dev/null; then
+  arch -x86_64 "$WORK/bin/loopcraft-cli" --version
+else
+  warn "skipping $ARCH CLI execution on $(uname -m)"
+fi
 echo "==> done"
 ls -lh "$DMG" "$CLI_ZIP"

@@ -41,7 +41,7 @@ mod web {
             log::warn!("no audio: {e:?}");
         }
         eframe::WebRunner::new()
-            .start(canvas, eframe::WebOptions::default(), Box::new(move |_| Ok(Box::new(LoopcraftApp::new(session)))))
+            .start(canvas, eframe::WebOptions::default(), Box::new(move |cc| Ok(Box::new(LoopcraftApp::new(session).with_context(&cc.egui_ctx)))))
             .await
             .map_err(|e| format!("{e:?}"))
     }

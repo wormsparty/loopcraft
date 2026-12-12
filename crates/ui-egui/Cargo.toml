@@ -36,7 +36,7 @@ egui_kittest = { workspace = true, features = ["eframe", "wgpu"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 eframe = { workspace = true, features = ["links"] }
-craft-update = { git = "https://github.com/storytold/craft-libs", rev = "6ac2a6a34ae83fc0f0bfb25a569ba6388b72266a" }
+craft-update = { git = "https://github.com/storytold/craft-libs", rev = "19c7739dcc45458722cb2c3767f0cf9ea3f9e568" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 # Unit tests need a Linux window backend without the desktop binary's feature unification.
