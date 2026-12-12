@@ -36,6 +36,10 @@ serde_json = { workspace = true }
 # Editor windows and the crash guard's exception codes.
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_LibraryLoader", "Win32_Graphics_Gdi", "Win32_UI_HiDpi"] }
 
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+# Raising the open-files limit the plugin processes inherit (MIT OR Apache-2.0). In the tree already.
+libc = "0.2"
+
 [build-dependencies]
 # Compiles the crash guard (`src/guard.c`) where there is a C compiler for it.
 cc = "1"

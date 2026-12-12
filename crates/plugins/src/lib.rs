@@ -38,9 +38,41 @@ impl Loader for Host {
     }
 }
 
-/// Makes this crate what loads installed plugins for the render.
+/// Makes this crate what loads installed plugins for the render, and lets the plugins open the
+/// files they need ([`raise_open_files`]).
 pub fn install() {
+    raise_open_files();
     hosted::set_loader(Box::new(Host));
+}
+
+/// The most open files the limit is raised to, where the system sets no bound of its own
+/// (Linux's default ceiling).
+#[cfg(all(unix, not(target_os = "macos")))]
+const MOST_OPEN_FILES: libc::rlim_t = 1 << 20;
+
+/// Lets this process open as many files as the system allows it (its hard limit), and so the
+/// processes its plugins start: a Windows plugin bridged with yabridge runs under a Wine server
+/// that inherits this limit, and the usual 1024 runs out as a big plugin shows its editor (its
+/// renderer starts dozens of threads, each with files of its own on the server). Wine then ends
+/// the plugin's process, and the bridge, which lives in ours, ends the app with it. Linux and
+/// FreeBSD; nothing elsewhere.
+pub fn raise_open_files() {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        // SAFETY: the limit is read into a struct of our own.
+        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+            return;
+        }
+        let most = if limit.rlim_max == libc::RLIM_INFINITY { MOST_OPEN_FILES } else { limit.rlim_max };
+        if limit.rlim_cur != libc::RLIM_INFINITY && limit.rlim_cur < most {
+            let raised = libc::rlimit { rlim_cur: most, rlim_max: limit.rlim_max };
+            // SAFETY: as above, from a struct of our own.
+            if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raised) } != 0 {
+                log::warn!("the open-files limit stays at {}: bridged plugins may run out of files", limit.rlim_cur);
+            }
+        }
+    }
 }
 
 /// Names the calling thread, the interface's, the one plugins are made and shown on.
@@ -105,6 +137,19 @@ pub fn editor_open(handle: u64) -> bool {
 pub fn stopped(handle: u64) -> Option<String> {
     let code = vst3::instance(handle).and_then(|instance| instance.crash()).or_else(|| clap::instance(handle).and_then(|instance| instance.crash()));
     code.map(guard::describe)
+}
+
+#[cfg(all(test, unix, not(target_os = "macos")))]
+mod limit_tests {
+    #[test]
+    fn the_open_files_limit_is_raised_to_what_the_system_allows() {
+        super::raise_open_files();
+        let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        // SAFETY: read into a struct of our own.
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) }, 0);
+        let most = if limit.rlim_max == libc::RLIM_INFINITY { super::MOST_OPEN_FILES } else { limit.rlim_max };
+        assert!(limit.rlim_cur >= most, "{} of {}", limit.rlim_cur, limit.rlim_max);
+    }
 }
 
 #[cfg(test)]
